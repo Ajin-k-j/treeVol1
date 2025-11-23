@@ -1,1 +1,213 @@
-<h1>Hi</h1>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Volunteer Dashboard - KCYM</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Firebase -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-app.js";
+        import { getFirestore, collection, query, orderBy, onSnapshot, doc, updateDoc } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-firestore.js";
+
+        const firebaseConfig = {
+            apiKey: "AIzaSyCqmQkICY9ddAI0-oGUmqciCxbyYhiNO-o",
+            authDomain: "christmastree-273bd.firebaseapp.com",
+            projectId: "christmastree-273bd",
+            storageBucket: "christmastree-273bd.firebasestorage.app",
+            messagingSenderId: "376008237242",
+            appId: "1:376008237242:web:5696c77ca97bf73fb0e283",
+            measurementId: "G-0LL64JRP2Z"
+        };
+
+        const app = initializeApp(firebaseConfig);
+        const db = getFirestore(app);
+        const COLLECTION_NAME = "christmas_gifts_v1";
+
+        let allGifts = [];
+
+        // Auth Check
+        window.checkAuth = () => {
+            const pass = document.getElementById('auth-pass').value;
+            if(pass === 'kcym2025') { // Simple client side check
+                document.getElementById('login-screen').classList.add('hidden');
+                document.getElementById('dashboard').classList.remove('hidden');
+                initDashboard();
+            } else {
+                alert('Incorrect Password');
+            }
+        };
+
+        function initDashboard() {
+            const q = query(collection(db, COLLECTION_NAME), orderBy("timestamp", "desc"));
+            onSnapshot(q, (snapshot) => {
+                allGifts = [];
+                snapshot.forEach((doc) => {
+                    allGifts.push({ id: doc.id, ...doc.data() });
+                });
+                renderTable();
+                updateStats();
+            });
+        }
+
+        window.updateStatus = async (id, status) => {
+            const ref = doc(db, COLLECTION_NAME, id);
+            await updateDoc(ref, { status: status });
+        };
+
+        function renderTable() {
+            const tbody = document.getElementById('gift-table-body');
+            tbody.innerHTML = '';
+            
+            const filter = document.getElementById('status-filter').value;
+            
+            const filtered = filter === 'all' ? allGifts : allGifts.filter(g => g.status === filter);
+
+            filtered.forEach(gift => {
+                const date = gift.timestamp ? new Date(gift.timestamp.seconds * 1000).toLocaleDateString() : 'N/A';
+                const amount = gift.type === 'card' ? '₹10' : '₹50';
+                
+                let statusColor = 'bg-yellow-100 text-yellow-800';
+                if(gift.status === 'approved') statusColor = 'bg-green-100 text-green-800';
+                if(gift.status === 'rejected') statusColor = 'bg-red-100 text-red-800';
+
+                const row = `
+                    <tr class="hover:bg-gray-50">
+                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">${date}</td>
+                        <td class="px-6 py-4 whitespace-nowrap">
+                            <div class="text-sm font-medium text-gray-900">${gift.name}</div>
+                            <div class="text-sm text-gray-500">${gift.phone}</div>
+                        </td>
+                        <td class="px-6 py-4 whitespace-nowrap">
+                            <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-blue-100 text-blue-800 uppercase">${gift.type}</span>
+                            <span class="ml-2 text-sm text-gray-600 font-bold">${amount}</span>
+                        </td>
+                        <td class="px-6 py-4 whitespace-nowrap">
+                            <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${statusColor} uppercase">${gift.status}</span>
+                        </td>
+                        <td class="px-6 py-4 whitespace-nowrap text-sm font-medium">
+                            ${gift.status === 'pending' ? `
+                                <button onclick="updateStatus('${gift.id}', 'approved')" class="text-green-600 hover:text-green-900 mr-3">Approve</button>
+                                <button onclick="updateStatus('${gift.id}', 'rejected')" class="text-red-600 hover:text-red-900">Reject</button>
+                            ` : ''}
+                            ${gift.status !== 'pending' ? `
+                                <button onclick="updateStatus('${gift.id}', 'pending')" class="text-gray-400 hover:text-gray-600 text-xs">Reset</button>
+                            ` : ''}
+                            <a href="tel:${gift.phone}" class="ml-3 text-blue-500 hover:text-blue-700">Call</a>
+                        </td>
+                    </tr>
+                `;
+                tbody.innerHTML += row;
+            });
+        }
+
+        function updateStats() {
+            const total = allGifts.length;
+            const approved = allGifts.filter(g => g.status === 'approved').length;
+            const pending = allGifts.filter(g => g.status === 'pending').length;
+            
+            // Calculate Money (Approximation)
+            let money = 0;
+            allGifts.filter(g => g.status === 'approved').forEach(g => {
+                money += g.type === 'card' ? 10 : 50;
+            });
+
+            document.getElementById('stat-total').innerText = total;
+            document.getElementById('stat-approved').innerText = approved;
+            document.getElementById('stat-pending').innerText = pending;
+            document.getElementById('stat-money').innerText = '₹' + money;
+        }
+
+        window.filterTable = () => renderTable();
+
+    </script>
+</head>
+<body class="bg-gray-100">
+
+    <!-- Login Screen -->
+    <div id="login-screen" class="min-h-screen flex items-center justify-center">
+        <div class="bg-white p-8 rounded-lg shadow-lg max-w-sm w-full">
+            <h1 class="text-2xl font-bold text-center mb-6 text-gray-800">Volunteer Access</h1>
+            <input type="password" id="auth-pass" placeholder="Enter Code" class="w-full px-4 py-2 border rounded-lg mb-4 focus:ring-2 focus:ring-blue-500 outline-none">
+            <button onclick="checkAuth()" class="w-full bg-blue-600 text-white font-bold py-2 rounded-lg hover:bg-blue-700">Login</button>
+            <p class="text-xs text-gray-400 mt-4 text-center">For KCYM Ponkandam Admins only</p>
+        </div>
+    </div>
+
+    <!-- Dashboard -->
+    <div id="dashboard" class="hidden min-h-screen">
+        <nav class="bg-white shadow-sm">
+            <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+                <div class="flex justify-between h-16">
+                    <div class="flex items-center">
+                        <h1 class="text-xl font-bold text-gray-800">🎄 Gift Manager</h1>
+                    </div>
+                    <div class="flex items-center">
+                        <span class="text-sm text-gray-500">KCYM Admin</span>
+                    </div>
+                </div>
+            </div>
+        </nav>
+
+        <main class="max-w-7xl mx-auto py-6 sm:px-6 lg:px-8">
+            
+            <!-- Stats Cards -->
+            <div class="grid grid-cols-2 gap-4 sm:grid-cols-4 mb-8">
+                <div class="bg-white overflow-hidden shadow rounded-lg px-4 py-5 sm:p-6">
+                    <dt class="text-sm font-medium text-gray-500 truncate">Total Gifts</dt>
+                    <dd class="mt-1 text-3xl font-semibold text-gray-900" id="stat-total">0</dd>
+                </div>
+                <div class="bg-white overflow-hidden shadow rounded-lg px-4 py-5 sm:p-6">
+                    <dt class="text-sm font-medium text-gray-500 truncate">Pending Review</dt>
+                    <dd class="mt-1 text-3xl font-semibold text-yellow-600" id="stat-pending">0</dd>
+                </div>
+                <div class="bg-white overflow-hidden shadow rounded-lg px-4 py-5 sm:p-6">
+                    <dt class="text-sm font-medium text-gray-500 truncate">Approved</dt>
+                    <dd class="mt-1 text-3xl font-semibold text-green-600" id="stat-approved">0</dd>
+                </div>
+                <div class="bg-white overflow-hidden shadow rounded-lg px-4 py-5 sm:p-6">
+                    <dt class="text-sm font-medium text-gray-500 truncate">Fund Raised</dt>
+                    <dd class="mt-1 text-3xl font-semibold text-blue-600" id="stat-money">₹0</dd>
+                </div>
+            </div>
+
+            <!-- Filter -->
+            <div class="flex justify-between items-center mb-4 px-4 sm:px-0">
+                <h2 class="text-lg leading-6 font-medium text-gray-900">Transactions</h2>
+                <select id="status-filter" onchange="filterTable()" class="block pl-3 pr-10 py-2 text-base border-gray-300 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm rounded-md border">
+                    <option value="all">All Status</option>
+                    <option value="pending" selected>Pending</option>
+                    <option value="approved">Approved</option>
+                    <option value="rejected">Rejected</option>
+                </select>
+            </div>
+
+            <!-- Table -->
+            <div class="flex flex-col">
+                <div class="-my-2 overflow-x-auto sm:-mx-6 lg:-mx-8">
+                    <div class="py-2 align-middle inline-block min-w-full sm:px-6 lg:px-8">
+                        <div class="shadow overflow-hidden border-b border-gray-200 sm:rounded-lg">
+                            <table class="min-w-full divide-y divide-gray-200">
+                                <thead class="bg-gray-50">
+                                    <tr>
+                                        <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Date</th>
+                                        <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Donor</th>
+                                        <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Gift</th>
+                                        <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Status</th>
+                                        <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Actions</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="bg-white divide-y divide-gray-200" id="gift-table-body">
+                                    <!-- Rows will be populated here -->
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+        </main>
+    </div>
+
+</body>
+</html>
