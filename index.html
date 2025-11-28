@@ -8,7 +8,8 @@
     <!-- Firebase -->
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-app.js";
-        import { getFirestore, collection, query, orderBy, onSnapshot, doc, updateDoc } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-firestore.js";
+        import { getFirestore, collection, query, orderBy, onSnapshot, doc, updateDoc, addDoc, setDoc, getDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-firestore.js";
+        import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/9.22.0/firebase-auth.js";
 
         const firebaseConfig = {
             apiKey: "AIzaSyCqmQkICY9ddAI0-oGUmqciCxbyYhiNO-o",
@@ -22,46 +23,306 @@
 
         const app = initializeApp(firebaseConfig);
         const db = getFirestore(app);
+        const auth = getAuth(app);
         const COLLECTION_NAME = "christmas_gifts_v1";
+        const MAIN_APP_URL = "https://christmastree-273bd.web.app"; // Public Tree URL
 
         let allGifts = [];
+        let currentUser = null;
+        let unsubscribe = null; 
+        let pendingAction = null; // For modal confirmation
 
-        // Auth Check
-        window.checkAuth = () => {
-            const pass = document.getElementById('auth-pass').value;
-            if(pass === 'kcym2025') { // Simple client side check
-                document.getElementById('login-screen').classList.add('hidden');
-                document.getElementById('dashboard').classList.remove('hidden');
-                initDashboard();
+        // --- UI HELPERS ---
+        window.showLoading = () => document.getElementById('global-loader').classList.remove('hidden');
+        window.hideLoading = () => document.getElementById('global-loader').classList.add('hidden');
+
+        window.showNotification = (message, title = "Notification") => {
+            document.getElementById('notif-title').innerText = title;
+            document.getElementById('notif-message').innerText = message;
+            document.getElementById('notification-modal').classList.remove('hidden');
+        };
+
+        window.closeNotification = () => {
+            document.getElementById('notification-modal').classList.add('hidden');
+        };
+
+        // --- CONFIRMATION MODAL LOGIC ---
+        window.requestStatusUpdate = (id, status) => {
+            pendingAction = { id, status };
+            
+            // Set color/text based on action
+            const btn = document.getElementById('confirm-action-btn');
+            const msg = document.getElementById('confirm-message');
+            
+            msg.innerText = `Are you sure you want to mark this gift as ${status.toUpperCase()}?`;
+            
+            if (status === 'approved') {
+                btn.className = "px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700 font-bold";
+            } else if (status === 'rejected') {
+                btn.className = "px-4 py-2 bg-red-600 text-white rounded hover:bg-red-700 font-bold";
             } else {
-                alert('Incorrect Password');
+                btn.className = "px-4 py-2 bg-gray-600 text-white rounded hover:bg-gray-700 font-bold";
+            }
+            
+            document.getElementById('confirmation-modal').classList.remove('hidden');
+        };
+
+        window.closeConfirmation = () => {
+            document.getElementById('confirmation-modal').classList.add('hidden');
+            pendingAction = null;
+        };
+
+        window.confirmAction = async () => {
+            if (!pendingAction) return;
+            const { id, status } = pendingAction;
+            closeConfirmation();
+            
+            try {
+                const ref = doc(db, COLLECTION_NAME, id);
+                const updateData = { status: status };
+                
+                // If approving, record who did it
+                if (status === 'approved') {
+                    updateData.approvedBy = currentUser.email;
+                }
+                
+                await updateDoc(ref, updateData);
+            } catch (e) {
+                showNotification("Error: Permission Denied or Network Issue.", "Error");
             }
         };
 
+        // --- AUTHENTICATION & ADMIN CHECK ---
+        
+        onAuthStateChanged(auth, async (user) => {
+            if (user) {
+                showLoading();
+                try {
+                    // SECURITY: Check if user is actually in the admins collection
+                    const adminRef = doc(db, 'admins', user.uid);
+                    const adminSnap = await getDoc(adminRef);
+
+                    if (adminSnap.exists()) {
+                        currentUser = user;
+                        document.getElementById('login-screen').classList.add('hidden');
+                        document.getElementById('dashboard').classList.remove('hidden');
+                        document.getElementById('admin-email').innerText = user.email;
+                        initDashboard();
+                        initBookingControl();
+                    } else {
+                        throw new Error("Not an Admin");
+                    }
+                } catch (error) {
+                    console.error("Admin Verification Failed:", error);
+                    showNotification("ACCESS DENIED: You are not authorized as an Admin.", "Error");
+                    signOut(auth);
+                } finally {
+                    hideLoading();
+                }
+            } else {
+                currentUser = null;
+                if(unsubscribe) unsubscribe(); 
+                document.getElementById('login-screen').classList.remove('hidden');
+                document.getElementById('dashboard').classList.add('hidden');
+                hideLoading();
+            }
+        });
+
+        window.handleLogin = async (e) => {
+            e.preventDefault();
+            const email = document.getElementById('auth-email').value;
+            const pass = document.getElementById('auth-pass').value;
+            const errorDiv = document.getElementById('login-error');
+            
+            showLoading();
+            try {
+                await signInWithEmailAndPassword(auth, email, pass);
+                errorDiv.classList.add('hidden');
+            } catch (error) {
+                console.error(error);
+                errorDiv.innerText = "Login Failed: " + error.message;
+                errorDiv.classList.remove('hidden');
+                hideLoading();
+            }
+        };
+
+        window.handleLogout = () => {
+            signOut(auth);
+        };
+
+        // --- DASHBOARD LOGIC ---
+
         function initDashboard() {
             const q = query(collection(db, COLLECTION_NAME), orderBy("timestamp", "desc"));
-            onSnapshot(q, (snapshot) => {
+            
+            unsubscribe = onSnapshot(q, (snapshot) => {
                 allGifts = [];
                 snapshot.forEach((doc) => {
                     allGifts.push({ id: doc.id, ...doc.data() });
                 });
+                updateApproverList();
                 renderTable();
                 updateStats();
+            }, (error) => {
+                console.error("Database Error:", error);
             });
         }
 
-        window.updateStatus = async (id, status) => {
-            const ref = doc(db, COLLECTION_NAME, id);
-            await updateDoc(ref, { status: status });
+        function updateApproverList() {
+            const approvers = new Set();
+            allGifts.forEach(g => {
+                if (g.approvedBy) approvers.add(g.approvedBy);
+                if (g.addedBy) approvers.add(g.addedBy);
+            });
+
+            const select = document.getElementById('approver-filter');
+            const currentVal = select.value;
+            
+            // Keep "All Approvers" option
+            select.innerHTML = '<option value="all">All Approvers</option>';
+            
+            approvers.forEach(email => {
+                const option = document.createElement('option');
+                option.value = email;
+                option.innerText = email;
+                select.appendChild(option);
+            });
+            
+            // Restore selection if it still exists
+            if ([...approvers].includes(currentVal)) {
+                select.value = currentVal;
+            }
+        }
+
+        // --- BOOKING CONTROL ---
+        function initBookingControl() {
+            onSnapshot(doc(db, "config", "christmas_settings"), (docSnap) => {
+                if (docSnap.exists()) {
+                    const isClosed = docSnap.data().closeBookings === true;
+                    updateBookingUI(isClosed);
+                } else {
+                    try {
+                        setDoc(doc(db, "config", "christmas_settings"), { closeBookings: false });
+                        updateBookingUI(false);
+                    } catch(e) { console.log("Config read error"); }
+                }
+            });
+        }
+
+        function updateBookingUI(isClosed) {
+            const btn = document.getElementById('booking-control-btn');
+            const status = document.getElementById('booking-status-text');
+            
+            if(isClosed) {
+                status.innerHTML = '<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-red-100 text-red-800 animate-pulse">🔴 Stopped</span>';
+                btn.innerText = "Resume Booking";
+                btn.className = "bg-green-600 text-white px-4 py-2 rounded shadow hover:bg-green-700 text-sm font-bold";
+                btn.onclick = () => toggleBooking(false);
+            } else {
+                status.innerHTML = '<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-800">🟢 Active</span>';
+                btn.innerText = "Stop Requests";
+                btn.className = "bg-red-600 text-white px-4 py-2 rounded shadow hover:bg-red-700 text-sm font-bold";
+                btn.onclick = () => toggleBooking(true);
+            }
+        }
+
+        window.toggleBooking = async (shouldClose) => {
+            try {
+                const ref = doc(db, "config", "christmas_settings");
+                await updateDoc(ref, { closeBookings: shouldClose });
+            } catch(e) {
+                showNotification("Error: You do not have permission to change settings.", "Permission Denied");
+            }
         };
+
+        // --- ACTIONS ---
+
+        // Now simply a wrapper for requestStatusUpdate (UI)
+        window.updateStatus = (id, status) => {
+            window.requestStatusUpdate(id, status);
+        };
+
+        window.openMessageModal = (message, name) => {
+            document.getElementById('msg-modal-content').innerText = message;
+            document.getElementById('msg-modal-title').innerText = "Message from " + name;
+            document.getElementById('message-modal').classList.remove('hidden');
+        };
+
+        window.closeMessageModal = () => {
+            document.getElementById('message-modal').classList.add('hidden');
+        };
+
+        window.copyShareLink = (id) => {
+            const url = `${MAIN_APP_URL}/?gift=${id}`;
+            navigator.clipboard.writeText(url).then(() => {
+                const btn = document.getElementById('copy-btn-' + id);
+                const originalHtml = btn.innerHTML;
+                btn.innerHTML = `<span class="text-green-600 text-xs font-bold">✓</span>`;
+                setTimeout(() => btn.innerHTML = originalHtml, 1000);
+            }).catch(err => {
+                showNotification("Could not copy link manually.", "Error");
+            });
+        };
+
+        window.openShareLink = (id) => {
+            const url = `${MAIN_APP_URL}/?gift=${id}`;
+            window.open(url, '_blank');
+        };
+
+        // --- MANUAL ENTRY ---
+        window.openManualModal = () => document.getElementById('manual-modal').classList.remove('hidden');
+        window.closeManualModal = () => document.getElementById('manual-modal').classList.add('hidden');
+
+        window.handleManualSubmit = async (e) => {
+            e.preventDefault();
+            const btn = document.getElementById('manual-submit-btn');
+            btn.disabled = true;
+            btn.innerText = "Processing...";
+
+            const data = {
+                type: document.querySelector('input[name="m-giftType"]:checked').value,
+                name: document.getElementById('m-name').value,
+                phone: document.getElementById('m-phone').value,
+                dob: document.getElementById('m-dob').value,
+                message: document.getElementById('m-message').value,
+                color: document.querySelector('input[name="m-color"]:checked').value,
+                timestamp: serverTimestamp(),
+                status: 'approved',
+                addedBy: currentUser.email // Tracks manual adder
+            };
+
+            try {
+                await addDoc(collection(db, COLLECTION_NAME), data);
+                showNotification('Gift Added Successfully!', "Success");
+                closeManualModal();
+                document.getElementById('manual-form').reset();
+            } catch (err) {
+                showNotification('Error: ' + err.message, "Error");
+            }
+            
+            btn.disabled = false;
+            btn.innerText = "Add Gift";
+        };
+
+        // --- RENDER & FILTER ---
 
         function renderTable() {
             const tbody = document.getElementById('gift-table-body');
             tbody.innerHTML = '';
             
-            const filter = document.getElementById('status-filter').value;
+            const statusFilter = document.getElementById('status-filter').value;
+            const typeFilter = document.getElementById('type-filter').value;
+            const approverFilter = document.getElementById('approver-filter').value;
+            const search = document.getElementById('search-input').value.toLowerCase();
             
-            const filtered = filter === 'all' ? allGifts : allGifts.filter(g => g.status === filter);
+            const filtered = allGifts.filter(g => {
+                const sMatch = statusFilter === 'all' || g.status === statusFilter;
+                const tMatch = typeFilter === 'all' || g.type === typeFilter;
+                // Check approver or manual adder
+                const aMatch = approverFilter === 'all' || (g.approvedBy === approverFilter) || (g.addedBy === approverFilter);
+                const searchMatch = g.name.toLowerCase().includes(search) || g.phone.includes(search);
+                return sMatch && tMatch && searchMatch && aMatch;
+            });
 
             filtered.forEach(gift => {
                 const date = gift.timestamp ? new Date(gift.timestamp.seconds * 1000).toLocaleDateString() : 'N/A';
@@ -71,8 +332,13 @@
                 if(gift.status === 'approved') statusColor = 'bg-green-100 text-green-800';
                 if(gift.status === 'rejected') statusColor = 'bg-red-100 text-red-800';
 
+                // Determine Approver/Adder Text
+                let approvedByText = '<span class="text-gray-400 text-xs">-</span>';
+                if(gift.approvedBy) approvedByText = `<span class="text-xs text-gray-600" title="${gift.approvedBy}">${gift.approvedBy.split('@')[0]}</span>`;
+                if(gift.addedBy) approvedByText = `<span class="text-xs text-purple-600 font-bold" title="Manually Added by ${gift.addedBy}">Manual: ${gift.addedBy.split('@')[0]}</span>`;
+
                 const row = `
-                    <tr class="hover:bg-gray-50">
+                    <tr class="hover:bg-gray-50 transition-colors">
                         <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">${date}</td>
                         <td class="px-6 py-4 whitespace-nowrap">
                             <div class="text-sm font-medium text-gray-900">${gift.name}</div>
@@ -82,18 +348,42 @@
                             <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-blue-100 text-blue-800 uppercase">${gift.type}</span>
                             <span class="ml-2 text-sm text-gray-600 font-bold">${amount}</span>
                         </td>
+                        <td class="px-6 py-4 whitespace-nowrap flex items-center gap-2">
+                            <button onclick="openMessageModal('${gift.message.replace(/'/g, "\\'")}', '${gift.name.replace(/'/g, "\\'")}')" class="text-gray-500 hover:text-blue-600 p-1 rounded hover:bg-blue-50" title="View Message">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
+                                </svg>
+                            </button>
+                            
+                            <!-- Open Link Button -->
+                            <button onclick="openShareLink('${gift.id}')" class="text-gray-500 hover:text-purple-600 p-1 rounded hover:bg-purple-50" title="Open Gift Page">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
+                                </svg>
+                            </button>
+
+                            <!-- Copy Link Button -->
+                            <button id="copy-btn-${gift.id}" onclick="copyShareLink('${gift.id}')" class="text-gray-500 hover:text-purple-600 p-1 rounded hover:bg-purple-50" title="Copy Link">
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2v-1M8 5a2 2 0 002 2h2a2 2 0 002-2M8 5a2 2 0 012-2h2a2 2 0 012 2m0 0h2a2 2 0 012 2v3m2 4H10m0 0l3-3m-3 3l3 3" />
+                                </svg>
+                            </button>
+                        </td>
                         <td class="px-6 py-4 whitespace-nowrap">
                             <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${statusColor} uppercase">${gift.status}</span>
                         </td>
+                        <td class="px-6 py-4 whitespace-nowrap">
+                            ${approvedByText}
+                        </td>
                         <td class="px-6 py-4 whitespace-nowrap text-sm font-medium">
                             ${gift.status === 'pending' ? `
-                                <button onclick="updateStatus('${gift.id}', 'approved')" class="text-green-600 hover:text-green-900 mr-3">Approve</button>
+                                <button onclick="updateStatus('${gift.id}', 'approved')" class="text-green-600 hover:text-green-900 mr-3 font-bold">Approve</button>
                                 <button onclick="updateStatus('${gift.id}', 'rejected')" class="text-red-600 hover:text-red-900">Reject</button>
                             ` : ''}
                             ${gift.status !== 'pending' ? `
                                 <button onclick="updateStatus('${gift.id}', 'pending')" class="text-gray-400 hover:text-gray-600 text-xs">Reset</button>
                             ` : ''}
-                            <a href="tel:${gift.phone}" class="ml-3 text-blue-500 hover:text-blue-700">Call</a>
+                            <a href="tel:${gift.phone}" class="ml-3 text-blue-500 hover:text-blue-700 border-l pl-3 border-gray-300">Call</a>
                         </td>
                     </tr>
                 `;
@@ -106,7 +396,6 @@
             const approved = allGifts.filter(g => g.status === 'approved').length;
             const pending = allGifts.filter(g => g.status === 'pending').length;
             
-            // Calculate Money (Approximation)
             let money = 0;
             allGifts.filter(g => g.status === 'approved').forEach(g => {
                 money += g.type === 'card' ? 10 : 50;
@@ -118,68 +407,121 @@
             document.getElementById('stat-money').innerText = '₹' + money;
         }
 
-        window.filterTable = () => renderTable();
+        window.applyFilters = () => renderTable();
 
     </script>
 </head>
 <body class="bg-gray-100">
 
+    <!-- Global Loader -->
+    <div id="global-loader" class="hidden fixed inset-0 z-50 bg-white bg-opacity-90 flex items-center justify-center">
+        <div class="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
+    </div>
+
+    <!-- Notification Modal (Replaces Alert) -->
+    <div id="notification-modal" class="hidden fixed inset-0 z-[80] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+        <div class="bg-white rounded-lg p-6 max-w-sm w-full shadow-xl transform transition-all">
+            <div class="text-lg font-bold mb-2 text-gray-800" id="notif-title">Notification</div>
+            <div class="text-gray-600 mb-4 text-sm" id="notif-message">Message goes here</div>
+            <button onclick="closeNotification()" class="w-full bg-blue-600 text-white py-2 rounded hover:bg-blue-700 font-bold shadow">OK</button>
+        </div>
+    </div>
+
+    <!-- Confirmation Modal -->
+    <div id="confirmation-modal" class="hidden fixed inset-0 z-[90] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
+        <div class="bg-white rounded-lg p-6 max-w-sm w-full shadow-xl">
+            <h3 class="text-lg font-bold mb-2 text-gray-800">Confirm Action</h3>
+            <p class="text-gray-600 mb-6 text-sm" id="confirm-message">Are you sure?</p>
+            <div class="flex justify-end gap-3">
+                <button onclick="closeConfirmation()" class="px-4 py-2 text-gray-600 hover:bg-gray-100 rounded font-medium">Cancel</button>
+                <button id="confirm-action-btn" onclick="confirmAction()" class="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700 font-bold">Yes, Proceed</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Login Screen -->
     <div id="login-screen" class="min-h-screen flex items-center justify-center">
-        <div class="bg-white p-8 rounded-lg shadow-lg max-w-sm w-full">
-            <h1 class="text-2xl font-bold text-center mb-6 text-gray-800">Volunteer Access</h1>
-            <input type="password" id="auth-pass" placeholder="Enter Code" class="w-full px-4 py-2 border rounded-lg mb-4 focus:ring-2 focus:ring-blue-500 outline-none">
-            <button onclick="checkAuth()" class="w-full bg-blue-600 text-white font-bold py-2 rounded-lg hover:bg-blue-700">Login</button>
-            <p class="text-xs text-gray-400 mt-4 text-center">For KCYM Ponkandam Admins only</p>
+        <div class="bg-white p-8 rounded-lg shadow-lg max-w-sm w-full border-t-4 border-blue-600">
+            <h1 class="text-2xl font-bold text-center mb-2 text-gray-800">Volunteer Access</h1>
+            <p class="text-sm text-gray-500 text-center mb-6">Sign in to manage gifts</p>
+            
+            <form onsubmit="handleLogin(event)">
+                <div id="login-error" class="hidden bg-red-100 text-red-700 p-2 rounded text-xs mb-4"></div>
+                <input type="email" id="auth-email" required placeholder="Email" class="w-full px-4 py-2 border rounded-lg mb-3 focus:ring-2 focus:ring-blue-500 outline-none">
+                <input type="password" id="auth-pass" required placeholder="Password" class="w-full px-4 py-2 border rounded-lg mb-6 focus:ring-2 focus:ring-blue-500 outline-none">
+                <button type="submit" class="w-full bg-blue-600 text-white font-bold py-2 rounded-lg hover:bg-blue-700 transition">Login</button>
+            </form>
+            <p class="text-xs text-gray-400 mt-4 text-center">Access restricted to KCYM Ponkandam</p>
         </div>
     </div>
 
     <!-- Dashboard -->
-    <div id="dashboard" class="hidden min-h-screen">
-        <nav class="bg-white shadow-sm">
+    <div id="dashboard" class="hidden min-h-screen pb-20">
+        <nav class="bg-white shadow-sm sticky top-0 z-20">
             <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
                 <div class="flex justify-between h-16">
-                    <div class="flex items-center">
+                    <div class="flex items-center gap-4">
                         <h1 class="text-xl font-bold text-gray-800">🎄 Gift Manager</h1>
+                        <div id="booking-status-text"></div>
                     </div>
-                    <div class="flex items-center">
-                        <span class="text-sm text-gray-500">KCYM Admin</span>
+                    <div class="flex items-center gap-4">
+                        <div id="booking-control-btn-container">
+                            <button id="booking-control-btn" class="text-xs">Loading...</button>
+                        </div>
+                        <div class="hidden md:block text-xs text-right">
+                            <div class="text-gray-900 font-bold" id="admin-email">User</div>
+                            <button onclick="handleLogout()" class="text-red-500 hover:text-red-700">Logout</button>
+                        </div>
+                        <button onclick="handleLogout()" class="md:hidden text-red-500 text-sm">Logout</button>
                     </div>
                 </div>
             </div>
         </nav>
 
-        <main class="max-w-7xl mx-auto py-6 sm:px-6 lg:px-8">
+        <main class="max-w-7xl mx-auto py-6 px-4 sm:px-6 lg:px-8">
             
             <!-- Stats Cards -->
             <div class="grid grid-cols-2 gap-4 sm:grid-cols-4 mb-8">
-                <div class="bg-white overflow-hidden shadow rounded-lg px-4 py-5 sm:p-6">
-                    <dt class="text-sm font-medium text-gray-500 truncate">Total Gifts</dt>
-                    <dd class="mt-1 text-3xl font-semibold text-gray-900" id="stat-total">0</dd>
+                <div class="bg-white overflow-hidden shadow rounded-lg px-4 py-5 sm:p-6 border-l-4 border-gray-300">
+                    <dt class="text-xs font-medium text-gray-500 truncate uppercase">Total</dt>
+                    <dd class="mt-1 text-2xl font-bold text-gray-900" id="stat-total">...</dd>
                 </div>
-                <div class="bg-white overflow-hidden shadow rounded-lg px-4 py-5 sm:p-6">
-                    <dt class="text-sm font-medium text-gray-500 truncate">Pending Review</dt>
-                    <dd class="mt-1 text-3xl font-semibold text-yellow-600" id="stat-pending">0</dd>
+                <div class="bg-white overflow-hidden shadow rounded-lg px-4 py-5 sm:p-6 border-l-4 border-yellow-400">
+                    <dt class="text-xs font-medium text-gray-500 truncate uppercase">Pending</dt>
+                    <dd class="mt-1 text-2xl font-bold text-yellow-600" id="stat-pending">...</dd>
                 </div>
-                <div class="bg-white overflow-hidden shadow rounded-lg px-4 py-5 sm:p-6">
-                    <dt class="text-sm font-medium text-gray-500 truncate">Approved</dt>
-                    <dd class="mt-1 text-3xl font-semibold text-green-600" id="stat-approved">0</dd>
+                <div class="bg-white overflow-hidden shadow rounded-lg px-4 py-5 sm:p-6 border-l-4 border-green-500">
+                    <dt class="text-xs font-medium text-gray-500 truncate uppercase">Approved</dt>
+                    <dd class="mt-1 text-2xl font-bold text-green-600" id="stat-approved">...</dd>
                 </div>
-                <div class="bg-white overflow-hidden shadow rounded-lg px-4 py-5 sm:p-6">
-                    <dt class="text-sm font-medium text-gray-500 truncate">Fund Raised</dt>
-                    <dd class="mt-1 text-3xl font-semibold text-blue-600" id="stat-money">₹0</dd>
+                <div class="bg-white overflow-hidden shadow rounded-lg px-4 py-5 sm:p-6 border-l-4 border-blue-500">
+                    <dt class="text-xs font-medium text-gray-500 truncate uppercase">Raised</dt>
+                    <dd class="mt-1 text-2xl font-bold text-blue-600" id="stat-money">...</dd>
                 </div>
             </div>
 
-            <!-- Filter -->
-            <div class="flex justify-between items-center mb-4 px-4 sm:px-0">
-                <h2 class="text-lg leading-6 font-medium text-gray-900">Transactions</h2>
-                <select id="status-filter" onchange="filterTable()" class="block pl-3 pr-10 py-2 text-base border-gray-300 focus:outline-none focus:ring-blue-500 focus:border-blue-500 sm:text-sm rounded-md border">
-                    <option value="all">All Status</option>
-                    <option value="pending" selected>Pending</option>
-                    <option value="approved">Approved</option>
-                    <option value="rejected">Rejected</option>
-                </select>
+            <!-- Actions & Filters -->
+            <div class="bg-white p-4 rounded-lg shadow mb-6 flex flex-col md:flex-row gap-4 justify-between items-center">
+                <div class="flex flex-col md:flex-row gap-2 w-full md:w-auto">
+                    <input type="text" id="search-input" onkeyup="applyFilters()" placeholder="Search Name or Phone..." class="border rounded-lg px-4 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none w-full md:w-64">
+                    <select id="status-filter" onchange="applyFilters()" class="border rounded-lg px-4 py-2 text-sm bg-gray-50">
+                        <option value="all">All Status</option>
+                        <option value="pending" selected>Pending</option>
+                        <option value="approved">Approved</option>
+                        <option value="rejected">Rejected</option>
+                    </select>
+                    <select id="type-filter" onchange="applyFilters()" class="border rounded-lg px-4 py-2 text-sm bg-gray-50">
+                        <option value="all">All Types</option>
+                        <option value="card">Card</option>
+                        <option value="ornament">Ornament</option>
+                    </select>
+                    <select id="approver-filter" onchange="applyFilters()" class="border rounded-lg px-4 py-2 text-sm bg-gray-50 md:w-48">
+                        <option value="all">All Approvers</option>
+                    </select>
+                </div>
+                <button onclick="openManualModal()" class="w-full md:w-auto bg-purple-600 text-white px-6 py-2 rounded-lg font-bold shadow hover:bg-purple-700 transition flex items-center justify-center gap-2">
+                    <span>+</span> Add Manual Gift
+                </button>
             </div>
 
             <!-- Table -->
@@ -193,7 +535,9 @@
                                         <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Date</th>
                                         <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Donor</th>
                                         <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Gift</th>
+                                        <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Msg</th>
                                         <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Status</th>
+                                        <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Approved By</th>
                                         <th scope="col" class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Actions</th>
                                     </tr>
                                 </thead>
@@ -207,6 +551,53 @@
             </div>
 
         </main>
+    </div>
+
+    <!-- Message Modal -->
+    <div id="message-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black bg-opacity-50">
+        <div class="bg-white rounded-lg p-6 max-w-sm w-full relative">
+            <button onclick="closeMessageModal()" class="absolute top-2 right-2 text-gray-400 hover:text-gray-600 text-xl">&times;</button>
+            <h3 class="text-lg font-bold mb-2 text-gray-800" id="msg-modal-title">Message</h3>
+            <div class="bg-gray-50 p-4 rounded border border-gray-200 text-gray-600 italic" id="msg-modal-content"></div>
+            <button onclick="closeMessageModal()" class="mt-4 w-full bg-gray-200 text-gray-700 py-2 rounded hover:bg-gray-300">Close</button>
+        </div>
+    </div>
+
+    <!-- Manual Entry Modal -->
+    <div id="manual-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-black bg-opacity-80">
+        <div class="bg-white rounded-xl max-w-md w-full p-6 relative shadow-2xl max-h-[90vh] overflow-y-auto">
+            <button onclick="closeManualModal()" class="absolute top-4 right-4 text-gray-400 hover:text-gray-800 text-2xl">&times;</button>
+            <h2 class="text-xl font-bold text-purple-600 mb-4">Manual Gift Entry</h2>
+            <form id="manual-form" onsubmit="handleManualSubmit(event)">
+                <div class="space-y-3">
+                    <div class="flex gap-2 justify-center bg-gray-100 p-1 rounded-lg">
+                        <label class="flex-1 text-center cursor-pointer"><input type="radio" name="m-giftType" value="card" checked class="peer sr-only"><div class="py-2 rounded-md text-xs font-bold text-gray-500 peer-checked:bg-white peer-checked:text-red-600 peer-checked:shadow-sm transition-all">Card (₹10)</div></label>
+                        <label class="flex-1 text-center cursor-pointer"><input type="radio" name="m-giftType" value="ornament" class="peer sr-only"><div class="py-2 rounded-md text-xs font-bold text-gray-500 peer-checked:bg-white peer-checked:text-green-600 peer-checked:shadow-sm transition-all">Ornament (₹50)</div></label>
+                    </div>
+                    <input type="text" id="m-name" required maxlength="15" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm" placeholder="Donor Name">
+                    <div class="grid grid-cols-2 gap-2">
+                        <input type="tel" id="m-phone" required pattern="[0-9]{10}" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm" placeholder="Mobile (10 digits)">
+                        <input type="date" id="m-dob" required class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm text-gray-500">
+                    </div>
+                    <textarea id="m-message" required maxlength="80" rows="2" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm" placeholder="Write a blessing..."></textarea>
+                    
+                    <div class="text-xs text-gray-500">Select Color:</div>
+                    <div class="flex gap-2 justify-center flex-wrap">
+                        <label class="cursor-pointer"><input type="radio" name="m-color" value="#ffffff" checked class="peer sr-only"><div class="w-6 h-6 rounded-full bg-gray-100 ring-1 ring-gray-300 peer-checked:ring-2 peer-checked:ring-purple-500"></div></label>
+                        <label class="cursor-pointer"><input type="radio" name="m-color" value="#fca5a5" class="peer sr-only"><div class="w-6 h-6 rounded-full bg-red-300 ring-1 ring-gray-300 peer-checked:ring-2 peer-checked:ring-purple-500"></div></label>
+                        <label class="cursor-pointer"><input type="radio" name="m-color" value="#fde047" class="peer sr-only"><div class="w-6 h-6 rounded-full bg-yellow-300 ring-1 ring-gray-300 peer-checked:ring-2 peer-checked:ring-purple-500"></div></label>
+                        <label class="cursor-pointer"><input type="radio" name="m-color" value="#93c5fd" class="peer sr-only"><div class="w-6 h-6 rounded-full bg-blue-300 ring-1 ring-gray-300 peer-checked:ring-2 peer-checked:ring-purple-500"></div></label>
+                        <label class="cursor-pointer"><input type="radio" name="m-color" value="#c4b5fd" class="peer sr-only"><div class="w-6 h-6 rounded-full bg-violet-300 ring-1 ring-gray-300 peer-checked:ring-2 peer-checked:ring-purple-500"></div></label>
+                        <label class="cursor-pointer"><input type="radio" name="m-color" value="#6ee7b7" class="peer sr-only"><div class="w-6 h-6 rounded-full bg-emerald-300 ring-1 ring-gray-300 peer-checked:ring-2 peer-checked:ring-purple-500"></div></label>
+                        <label class="cursor-pointer"><input type="radio" name="m-color" value="#fdba74" class="peer sr-only"><div class="w-6 h-6 rounded-full bg-orange-300 ring-1 ring-gray-300 peer-checked:ring-2 peer-checked:ring-purple-500"></div></label>
+                    </div>
+                </div>
+                <div class="bg-yellow-50 p-2 text-xs text-yellow-700 mt-2 rounded border border-yellow-200">
+                    Note: Gifts added manually are automatically <strong>Approved</strong>.
+                </div>
+                <button type="submit" id="manual-submit-btn" class="w-full mt-4 bg-purple-600 hover:bg-purple-700 text-white font-bold py-3 rounded-lg shadow-md text-sm">Add Gift</button>
+            </form>
+        </div>
     </div>
 
 </body>
